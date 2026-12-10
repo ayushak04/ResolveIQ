@@ -1,0 +1,157 @@
+# Environment files and local credentials
+# Only the root environment template is approved for version control.
+.env
+.env.*
+.env-*
+.env_*
+.envrc
+.envrc.*
+!/.env.example
+
+# Only the root Streamlit secrets template is approved. Keep runtime variants
+# private in nested Streamlit apps as well.
+**/.streamlit/secrets*.toml*
+!/.streamlit/secrets.toml.example
+
+.secrets/
+secrets.json
+secrets.*.json
+credentials.json
+credentials_*.json
+credentials-*.json
+client_secret*.json
+token.json
+token_*.json
+token-*.json
+token.pickle
+token.pkl
+.netrc
+_netrc
+.pypirc
+.pgpass
+pgpass.conf
+.pg_service.conf
+*.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+id_rsa
+id_dsa
+id_ecdsa
+id_ecdsa_sk
+id_ed25519
+id_ed25519_sk
+
+# Python bytecode, virtual environments and generated distributions
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+ENV/
+/build/
+/dist/
+/wheels/
+*.egg
+*.egg-info/
+.eggs/
+
+# Test caches and coverage output
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.cache/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Editor and OS files
+.idea/
+.vscode/
+.claude
+*.swp
+*.swo
+*~
+.project
+.pydevproject
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local logs, temporary files and run output
+logs/
+*.log
+*.log.[0-9]*
+*.log.gz
+*.tmp
+/tmp/
+.runs/
+/runtime/
+
+# Local databases, backups, Redis snapshots and Docker volumes
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite*-journal
+*.sqlite*-shm
+*.sqlite*-wal
+*.dump
+*.dump.gz
+*.dump.bz2
+*.dump.xz
+*.dump.zst
+*.backup
+*.backup.gz
+*.bak
+*.sql.gz
+*.sql.bz2
+*.sql.xz
+*.sql.zst
+/dump.sql
+/backup.sql
+/pg_dump*.sql
+/backups/
+/dumps/
+pgdata/
+postgres_data/
+redis_data/
+*.rdb
+*.rdb.gz
+*.aof
+*.aof.gz
+appendonlydir/
+.docker/
+docker-volumes/
+
+# Private evidence, generated reports and internal documentation
+/output/
+/verification/
+/evidence/
+/reports/
+/STAGE*_IMPLEMENTATION.md
+*Activity_Activity_Log.pdf
+# Keep documentation local until a publication policy is approved.
+docs/
+
+# Ticket data and exports. Keep all seed batches local pending GH-2D approval.
+# Put raw ticket data and unapproved exports in these local directories.
+# Ignore children so data/README.md can be re-included.
+/data/*
+!/data/README.md
+/exports/
+/uploads/
+/customer_data/
+/tickets.csv
+/customer_tickets*.csv
+/ticket_export*.csv

@@ -1,0 +1,448 @@
+{
+  "schemas": {
+    "HTTPValidationError": {
+      "properties": {
+        "detail": {
+          "items": {
+            "$ref": "#/components/schemas/ValidationError"
+          },
+          "type": "array",
+          "title": "Detail"
+        }
+      },
+      "type": "object",
+      "title": "HTTPValidationError"
+    },
+    "OverviewResponse": {
+      "properties": {
+        "total_tickets": {
+          "type": "integer",
+          "title": "Total Tickets",
+          "description": "Total tickets in the dashboard window."
+        },
+        "by_priority": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "type": "object",
+          "title": "By Priority",
+          "description": "Triaged ticket counts per priority."
+        },
+        "by_category": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "type": "object",
+          "title": "By Category",
+          "description": "Triaged ticket counts per category."
+        },
+        "by_sentiment": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "type": "object",
+          "title": "By Sentiment",
+          "description": "Triaged ticket counts per sentiment."
+        }
+      },
+      "type": "object",
+      "required": [
+        "total_tickets",
+        "by_priority",
+        "by_category",
+        "by_sentiment"
+      ],
+      "title": "OverviewResponse"
+    },
+    "TicketResponse": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "title": "Id",
+          "description": "Ticket ID, e.g. ticket_001."
+        },
+        "subject": {
+          "type": "string",
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Subject"
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 50000,
+          "minLength": 1,
+          "title": "Body"
+        },
+        "from_name": {
+          "type": "string",
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "From Name"
+        },
+        "from_email": {
+          "type": "string",
+          "format": "email",
+          "title": "From Email"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "title": "Created At"
+        },
+        "triage": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/TriageOutput"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object",
+      "required": [
+        "id",
+        "subject",
+        "body",
+        "from_name",
+        "from_email",
+        "created_at"
+      ],
+      "title": "TicketResponse"
+    },
+    "TicketSeedRequest": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^ticket_\\d{3}$",
+          "title": "Id",
+          "description": "Pre-assigned ticket ID, must match `ticket_NNN` where NNN is 3 digits."
+        },
+        "subject": {
+          "type": "string",
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Subject"
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 50000,
+          "minLength": 1,
+          "title": "Body",
+          "description": "Email body text. Plain text or rendered HTML stripped."
+        },
+        "from_name": {
+          "type": "string",
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "From Name"
+        },
+        "from_email": {
+          "type": "string",
+          "format": "email",
+          "title": "From Email",
+          "description": "Sender's email address; format validated automatically."
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "title": "Created At",
+          "description": "When the original email arrived."
+        }
+      },
+      "type": "object",
+      "required": [
+        "id",
+        "subject",
+        "body",
+        "from_name",
+        "from_email",
+        "created_at"
+      ],
+      "title": "TicketSeedRequest"
+    },
+    "TriageOutput": {
+      "properties": {
+        "priority": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ],
+          "title": "Priority",
+          "description": "How urgent is this ticket? critical = production outage, security incident, or churn threat from a paying customer. high = blocked workflow, time-sensitive issue, formal escalation. medium = non-urgent issue affecting daily work. low = general question, onboarding help, or feature request."
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "billing",
+            "technical",
+            "feature_request",
+            "complaint",
+            "general"
+          ],
+          "title": "Category",
+          "description": "What kind of ticket is this? billing = payments, invoices, plan changes, refunds. technical = errors, bugs, login issues, API failures, integration problems. feature_request = asking for new functionality or improvements. complaint = frustration, dissatisfaction, churn risk. general = questions, onboarding, how-to, anything else."
+        },
+        "sentiment": {
+          "type": "string",
+          "enum": [
+            "positive",
+            "neutral",
+            "negative",
+            "angry"
+          ],
+          "title": "Sentiment",
+          "description": "How is the customer feeling? positive = grateful, excited, happy. neutral = professional, businesslike, calm. negative = frustrated, disappointed. angry = furious, threatening, escalating to executives or legal."
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Summary",
+          "description": "One sentence summarizing what the customer is asking or reporting. Capture the core issue, don't paraphrase."
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "title": "Tags",
+          "description": "2 to 5 short kebab-case tags capturing key signals (e.g., 'login-issue', 'auth-error', 'urgent', 'churn-risk', 'refund-request')."
+        }
+      },
+      "type": "object",
+      "required": [
+        "priority",
+        "category",
+        "sentiment",
+        "summary",
+        "tags"
+      ],
+      "title": "TriageOutput"
+    },
+    "ValidationError": {
+      "properties": {
+        "loc": {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "type": "array",
+          "title": "Location"
+        },
+        "msg": {
+          "type": "string",
+          "title": "Message"
+        },
+        "type": {
+          "type": "string",
+          "title": "Error Type"
+        },
+        "input": {
+          "title": "Input"
+        },
+        "ctx": {
+          "type": "object",
+          "title": "Context"
+        }
+      },
+      "type": "object",
+      "required": [
+        "loc",
+        "msg",
+        "type"
+      ],
+      "title": "ValidationError"
+    }
+  },
+  "operations": {
+    "GET /health": {
+      "operationId": "health_health_get",
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object",
+                "title": "Response Health Health Get"
+              }
+            }
+          }
+        }
+      }
+    },
+    "POST /tickets": {
+      "operationId": "create_ticket_tickets_post",
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/TicketSeedRequest"
+            }
+          }
+        }
+      },
+      "responses": {
+        "201": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TicketResponse"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "GET /tickets": {
+      "operationId": "list_tickets_tickets_get",
+      "parameters": [
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "maximum": 200,
+            "minimum": 1,
+            "description": "Max tickets returned (1-200)",
+            "default": 20,
+            "title": "Limit"
+          },
+          "description": "Max tickets returned (1-200)"
+        },
+        {
+          "name": "offset",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Pagination offset",
+            "default": 0,
+            "title": "Offset"
+          },
+          "description": "Pagination offset"
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/TicketResponse"
+                },
+                "title": "Response List Tickets Tickets Get"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "POST /tickets/{ticket_id}/triage": {
+      "operationId": "retriage_ticket_tickets__ticket_id__triage_post",
+      "parameters": [
+        {
+          "name": "ticket_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "Ticket Id"
+          }
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TicketResponse"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "GET /overview": {
+      "operationId": "get_overview_overview_get",
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OverviewResponse"
+              }
+            }
+          }
+        }
+      }
+    },
+    "POST /overview/refresh": {
+      "operationId": "refresh_overview_overview_refresh_post",
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OverviewResponse"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

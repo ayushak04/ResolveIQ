@@ -1,0 +1,84 @@
+# Docker Compose file for ResolveIQ's local infrastructure.
+# See README.md for secret provisioning and startup prerequisites.
+# Stop with: docker compose down
+# Checking it's running: docker compose ps
+# Tailing the logs (useful when debugging): docker compose logs -f postgres
+# Connecting to Postgres directly: docker compose exec postgres psql -U triage -d triage
+# Connecting to Redis directly:    docker compose exec redis redis-cli
+# Browse Redis visually:           RedisInsight desktop app → connect to localhost:6379
+# Type \dt to list tables, \q to quit psql.
+
+services:
+
+  postgres:
+    image: postgres:16-alpine          # Official Postgres image, Alpine Linux variant (small, ~80MB)
+    container_name: triage_postgres    # Friendly name shown in `docker ps`
+    restart: unless-stopped            # Auto-restart on crash, but not if you `docker stop` it manually
+    environment:
+      POSTGRES_USER: triage            # Username for the DB connection
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_bootstrap_password
+      POSTGRES_DB: triage              # Database name created on first startup
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        check_password_file() (
+          export LC_ALL=C
+          file=/run/secrets/postgres_bootstrap_password
+          [ "$${POSTGRES_PASSWORD_FILE:-}" = "$$file" ] &&
+            [ -z "$${POSTGRES_PASSWORD:-}" ] &&
+            [ -f "$$file" ] && [ ! -L "$$file" ] && [ -s "$$file" ] && [ -r "$$file" ] || return 1
+          # The sentinel preserves trailing newlines through command substitution.
+          value=$$(cat "$$file" && printf '.') || return 1
+          bytes=$$(wc -c < "$$file") || return 1
+          [ "$$bytes" -gt 0 ] && [ "$${#value}" -eq "$$((bytes + 1))" ] || return 1
+          cr=$$(printf '\r')
+          lf=$$(printf '\nx')
+          lf=$${lf%x}
+          bom=$$(printf '\357\273\277')
+          case "$$value" in
+            *"$$cr"*|*"$$lf"*|"$$bom"*) return 1 ;;
+          esac
+        )
+        if ! check_password_file 2>/dev/null; then
+          printf '%s\n' 'ResolveIQ: invalid PostgreSQL bootstrap credential file.' >&2
+          exit 78
+        fi
+        exec /usr/local/bin/docker-entrypoint.sh "$$@"
+      - resolveiq-postgres
+    command: ["postgres"]              # An entrypoint override replaces the image's default CMD
+    ports:
+      - "127.0.0.1:55432:5432"                 # Expose container's port 5432
+    volumes:
+      - postgres_data:/var/lib/postgresql/data  # Persistent storage — survives container restarts
+      - type: bind
+        source: ./.secrets/postgres-bootstrap-password
+        target: /run/secrets/postgres_bootstrap_password
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U triage -d triage"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine              # Official Redis image, Alpine variant (~40MB)
+    container_name: triage_redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"                    # Standard Redis port — exposed to host so Python can connect via localhost
+    volumes:
+      - redis_data:/data               # Persistent storage for AOF/RDB files
+    command: redis-server --appendonly yes  # Enable AOF persistence (writes survive restart)
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:                       # Named volume, lives in Docker's storage area
+  redis_data:                          # Persisted Redis dataset
+
