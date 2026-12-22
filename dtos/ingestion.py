@@ -1,9 +1,11 @@
 """New intake contracts; never use these to relax the legacy seed/API DTO."""
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, StrictStr, field_validator
+
+from dtos.timestamps import normalize_utc
 
 IngestionSource = Literal["website", "csv", "api"]
 ProcessingStatus = Literal["pending", "processing", "completed", "failed"]
@@ -45,8 +47,8 @@ class TicketIntake(BaseModel):
 
     @field_validator("occurred_at")
     @classmethod
-    def utc_timestamp(cls, value):
-        return value.astimezone(timezone.utc) if value is not None else None
+    def utc_timestamp(cls, value: datetime | None) -> datetime | None:
+        return normalize_utc(value) if value is not None else None
 
 
 class IngestionContext(BaseModel):

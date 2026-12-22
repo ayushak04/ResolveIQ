@@ -18,7 +18,7 @@ from db.session import settings
 from dtos.ingestion import IngestionResult
 from models.ticket import Ticket
 from services.ingestion_service import IdempotencyConflict, ExternalIdConflict, TicketIdExhausted
-from tests.test_ingestion import intake
+from tests.test_ingestion import UTC_OVERFLOWS, intake
 from tests.test_analysis import output
 
 KEY_A="dummy-integration-a-key-for-offline-tests-only-0001"
@@ -142,6 +142,20 @@ class IntakeEndpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code,422)
             self.assertEqual(response.json()['detail'][0]['loc'][0],'body')
         self.service.ingest.assert_not_awaited()
+
+    async def test_invalid_timestamp_is_sanitized_before_ingestion(self):
+        for timestamp in UTC_OVERFLOWS + ("2026-01-01T00:00:00", "PRIVATE_INVALID_TIME"):
+            with self.subTest(timestamp=timestamp):
+                response = await self.client.post("/intake/tickets", headers=headers(),
+                    json=payload(occurred_at=timestamp, body="PRIVATE_TICKET_BODY"))
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                error, = response.json()["detail"]
+                self.assertEqual(error["loc"], ["body", "occurred_at"])
+                self.assertEqual(set(error), {"loc", "msg", "type"})
+                for private in (timestamp, "PRIVATE_TICKET_BODY", KEY_A):
+                    self.assertNotIn(private, response.text)
+        self.service.ingest.assert_not_called()
 
     async def test_validation_never_echoes_private_inputs_or_supplied_credentials(self):
         response=await self.client.post('/intake/tickets',headers=headers(),json=payload(api_key=KEY_A,subject=" "))

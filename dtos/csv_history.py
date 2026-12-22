@@ -1,11 +1,13 @@
 """Privacy-limited, bounded CSV read contracts."""
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BeforeValidator, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from dtos.csv_import import ErrorCode, ErrorField
 from dtos.llm import TriageOutput
+from dtos.timestamps import normalize_utc
+
 
 def iso_time(value):
     if isinstance(value, str):
@@ -18,7 +20,7 @@ def iso_time(value):
     return value
 
 
-UtcTime = Annotated[AwareDatetime, BeforeValidator(iso_time), AfterValidator(lambda value: value.astimezone(timezone.utc))]
+UtcTime = Annotated[AwareDatetime, BeforeValidator(iso_time), AfterValidator(normalize_utc)]
 ImportId = Annotated[str, Field(pattern=r'^[0-9a-f]{32}$')]
 ImportStatus = Literal['registered', 'processing', 'completed', 'completed_with_errors', 'failed']
 Outcome = Literal['accepted', 'rejected', 'failed']

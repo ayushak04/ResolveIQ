@@ -29,6 +29,7 @@ from services.csv_parser import CsvInputError, parse_csv, fingerprint, FIELDS
 from services.csv_upload_service import CsvUploadService, CsvUploadFailure
 from services.csv_import_service import ImportConflict, ImportClaimLost, ImportBusy
 from services.ingestion_service import ExternalIdConflict
+from tests.test_ingestion import UTC_OVERFLOWS
 from tests.test_intake_api import KEY_A, KEY_B, REGISTRY, headers
 
 LIMITS = CsvUploadLimits(_env_file=None)
@@ -36,6 +37,12 @@ HEADER = ','.join(FIELDS[:4]) + '\n'
 VALID = HEADER + 'Synthetic request,Test body,Test Sender,test@example.com\n'
 OWNER = APIIntegration('client-a')
 NOW = datetime.now(timezone.utc)
+
+
+def mixed_timestamps(timestamp):
+    return ('subject,body,from_name,from_email,occurred_at\n'
+            f'Bad,PRIVATE_BODY,C,test@example.com,{timestamp}\n'
+            'A,B,C,test@example.com,2026-01-01T05:30:00+05:30\n')
 
 
 def view(**changes):
@@ -125,6 +132,18 @@ class ParserTests(unittest.TestCase):
         for value in ('2026-10-31T10:00:00','nonsense','12345','x'*65):
             row=self.parse(','.join(FIELDS)+'\nA,B,C,test@example.com,'+value+',\n')[0]
             self.assertEqual(row.error_fields,('occurred_at',))
+
+    def test_bad_timestamp_only_rejects_its_own_row(self):
+        for timestamp in UTC_OVERFLOWS + ('malformed', '2026-01-01T00:00:00'):
+            with self.subTest(timestamp=timestamp):
+                bad, good = self.parse(mixed_timestamps(timestamp))
+                self.assertIsNone(bad.ticket)
+                self.assertEqual((bad.error_code, bad.error_fields), ('invalid_value', ('occurred_at',)))
+                self.assertEqual((bad.identity.row_number, good.identity.row_number), (1, 2))
+                self.assertEqual(good.ticket.occurred_at, datetime(2026, 1, 1, tzinfo=timezone.utc))
+                # CSV row identity uses the original field text, even for equivalent offsets.
+                self.assertEqual(good.identity.row_fingerprint,
+                    'd70086a40009341b91a5a44a53c448997a2f8539173c94427e6a43d4e1cb66ca')
 
     def test_canonical_oversize_is_row_rejection(self):
         row=self.parse(HEADER+'x'*501+',B,C,test@example.com\n')[0]
@@ -322,6 +341,34 @@ class CsvHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.status_code,201);self.assertEqual(r.headers['cache-control'],'no-store')
         args=self.service.upload.await_args.args
         self.assertEqual((args[0].origin,args[2],args[3]),('client-a','test.csv','stable-request-1'))
+
+    async def test_timestamp_overflow_returns_safe_partial_results(self):
+        repo = foundation()
+        self.service = CsvUploadService(repo, LIMITS)
+        repo.snapshot.return_value = (view(status='completed_with_errors', total_rows=2, rejected=1), [
+            CsvRowReceipt('a'*32, 1, 'rejected', None, 'invalid_value', ('occurred_at',), False),
+            CsvRowReceipt('a'*32, 2, 'accepted', 'b'*20, None, (), False)])
+        timestamp = UTC_OVERFLOWS[0]
+        data = mixed_timestamps(timestamp).encode()
+        response = await self.post(data)
+        self.assertEqual(response.status_code, 201)
+        registration = repo.register.await_args.args[1]
+        self.assertEqual(registration.operation_key, headers()['Idempotency-Key'])
+        self.assertEqual(registration.content_fingerprint, fingerprint(data))
+        repo.record_problem.assert_awaited_once()
+        problem = repo.record_problem.await_args.args[-1]
+        self.assertEqual((problem.row_number, problem.outcome, problem.error_code, problem.error_fields),
+                         (1, 'rejected', 'invalid_value', ('occurred_at',)))
+        repo.record_ticket.assert_awaited_once()
+        identity, ticket = repo.record_ticket.await_args.args[-2:]
+        self.assertEqual((identity.row_number, ticket.subject), (2, 'A'))
+        repo.finalize.assert_awaited_once()
+        body = response.json()
+        self.assertEqual((body['status'], body['rejected'], body['accepted']), ('completed_with_errors', 1, 1))
+        self.assertEqual(body['rows'][0]['error_fields'], ['occurred_at'])
+        self.assertEqual(body['rows'][1]['ticket_id'], 'b'*20)
+        for private in (timestamp, 'PRIVATE_BODY', 'test@example.com', KEY_A):
+            self.assertNotIn(private, response.text)
 
     async def test_authentication_before_receive_or_parse(self):
         for supplied,expected in (({},401),(headers(key='invalid'),401)):
