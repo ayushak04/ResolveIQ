@@ -35,10 +35,10 @@ class TicketRepository:
         return await self._session.get(Ticket, ticket_id)
 
     async def list_all(self, limit: int = 100, offset: int = 0) -> list[Ticket]:
-        """Paginated list, newest first."""
+        """Newest first, with a stable order for tickets created at the same instant."""
         stmt = (
             select(Ticket)                            # SELECT * FROM tickets
-            .order_by(Ticket.created_at.desc())       # ORDER BY created_at DESC
+            .order_by(Ticket.created_at.desc(), Ticket.id.desc())
             .limit(limit)                             # LIMIT N
             .offset(offset)                           # OFFSET M
         )
