@@ -389,8 +389,8 @@ else:
     Support request -> PostgreSQL (raw request + pending state) -> commit
         -> FastAPI or an explicit analysis script
         -> Groq primary: {PRIMARY_MODEL}
-             -> rate limit? retry after {' / '.join(str(delay) + 's' for delay in RETRY_DELAYS_SECONDS)}
-             -> primary fails? fallback: {FALLBACK_MODEL} (same retry schedule)
+             -> Transient failures share three retries with jitter up to {' / '.join(str(delay) + 's' for delay in RETRY_DELAYS_SECONDS)} and respect Retry-After
+             -> Only a model-specific rejection allows one switch to {FALLBACK_MODEL}
         -> Pydantic-validated output -> PostgreSQL analysis + completed state -> commit
         -> optional Redis classification cache
         -> Streamlit joins results to PostgreSQL request IDs -> charts / table / CSV

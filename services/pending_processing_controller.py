@@ -89,7 +89,7 @@ class PendingProcessingController:
         if inspect.isawaitable(classifier):
             classifier = await classifier
         try:
-            service = ProcessingService(self.sessions, self.cache, classifier,
+            service = ProcessingService(self.sessions, self.cache, classifier, run_deadline=deadline,
                                         model_timeout_seconds=self.policy.inference_deadline_seconds)
             # Concurrency is deliberately one.  The fixed candidate list means
             # this loop cannot poll, reschedule, or admit more than its bound.

@@ -29,6 +29,7 @@ from services.pending_processing_controller import ControllerRunSummary, Pending
 from services.processing_service import (AnalysisFailed, ProcessingBusy,
     ProcessingResult)
 from services.triage_service import TriageService
+from services.provider_retry import Failure, ProviderFailure
 from tests.test_analysis import output
 
 
@@ -188,7 +189,7 @@ class ControllerPolicyTests(unittest.TestCase):
         with patch("services.triage_service.ChatGroq", side_effect=[primary, fallback]) as constructor:
             TriageService(api_key="offline-key")
         self.assertNotIn("timeout", constructor.call_args.kwargs)
-        self.assertNotIn("max_retries", constructor.call_args.kwargs)
+        self.assertEqual([call.kwargs["max_retries"] for call in constructor.call_args_list], [0, 0])
         self.assertNotIn("max_tokens", constructor.call_args.kwargs)
 
     def test_shared_selection_claim_predicate_uses_only_trusted_metadata_and_durable_state(self):
@@ -240,8 +241,6 @@ class ControllerEligibilitySqlTests(unittest.IsolatedAsyncioTestCase):
 
 class ControllerRunTests(unittest.IsolatedAsyncioTestCase):
     async def test_httpx_request_logs_are_private_during_controller_run(self):
-        from groq import BadRequestError
-
         credential = "RESOLVEIQ_SYNTHETIC_URL_CREDENTIAL_551b"
         outside_message = "unrelated HTTPX INFO from a sibling task"
         url_logger = logging.getLogger("httpx")
@@ -262,7 +261,8 @@ class ControllerRunTests(unittest.IsolatedAsyncioTestCase):
                 def reply(request):
                     requests.append(request)
                     if use_credential:
-                        return httpx.Response(400, json={"error": {"message": SENSITIVE_MARKER}})
+                        code = "model_decommissioned" if len(requests) == 1 else "invalid_request_error"
+                        return httpx.Response(400, json={"error": {"code": code, "message": SENSITIVE_MARKER}})
                     return httpx.Response(200, json={"choices": [{
                         "index": 0, "finish_reason": "tool_calls", "message": {
                             "role": "assistant", "tool_calls": [{"id": "synthetic-call", "type": "function",
@@ -291,8 +291,9 @@ class ControllerRunTests(unittest.IsolatedAsyncioTestCase):
                         release.set()
                         await sibling
                         if use_credential:
-                            with self.assertRaises(BadRequestError):
+                            with self.assertRaises(ProviderFailure) as failure:
                                 await classifier.triage_with_metadata("Synthetic", SENSITIVE_MARKER)
+                            self.assertEqual(failure.exception.category, Failure.INVALID_REQUEST)
                             raise AnalysisFailed(durable_failure_recorded=True)
                         result = await classifier.triage_with_metadata("Synthetic", SENSITIVE_MARKER)
                         self.assertEqual(result.output, expected)
@@ -360,15 +361,14 @@ class ControllerRunTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([record.getMessage() for record in records], [outside_message])
 
     async def test_groq_mocked_error_cannot_log_ticket_after_runtime_debug_change(self):
-        from groq import BadRequestError
-
         requests = []
         def provider_error(request):
             # Verify the actual adapter sent the synthetic ticket to the fake
             # transport, which reflects the marker in its error too.
             self.assertIn(SENSITIVE_MARKER.encode(), request.content)
             requests.append(request)
-            return httpx.Response(400, json={"error": {"message": SENSITIVE_MARKER}})
+            code = "model_decommissioned" if len(requests) == 1 else "invalid_request_error"
+            return httpx.Response(400, json={"error": {"code": code, "message": SENSITIVE_MARKER}})
 
         transport = httpx.MockTransport(provider_error)
 
@@ -393,8 +393,9 @@ class ControllerRunTests(unittest.IsolatedAsyncioTestCase):
             sdk_log.setLevel(logging.DEBUG)
             self.assertTrue(sdk_log.isEnabledFor(logging.DEBUG))
             self.assertFalse(loop.get_debug())
-            with self.assertRaises(BadRequestError):
+            with self.assertRaises(ProviderFailure) as failure:
                 await real_service.triage_with_metadata("Synthetic", SENSITIVE_MARKER)
+            self.assertEqual(failure.exception.category, Failure.INVALID_REQUEST)
             raise AnalysisFailed(durable_failure_recorded=True)
 
         def processing_factory(sessions, cache, classifier, **kwargs):

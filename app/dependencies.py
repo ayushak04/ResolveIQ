@@ -47,8 +47,9 @@ def get_cache_repo() -> TriageCacheRepository:
     return TriageCacheRepository(redis_client)
 
 
-def get_triage_service() -> TriageService:
-    return TriageService()
+async def get_triage_service() -> AsyncGenerator[TriageService, None]:
+    async with TriageService.for_manual() as classifier:
+        yield classifier
 
 
 def get_analysis_repo(session: AsyncSession = Depends(get_session)) -> AnalysisRepository:
