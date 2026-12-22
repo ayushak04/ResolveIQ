@@ -10,12 +10,16 @@ import subprocess
 import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from uuid import uuid4
 import httpx
+from sqlalchemy.dialects import postgresql
 
 os.environ.setdefault("GROQ_API_KEY", "offline-placeholder")
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://offline:offline@localhost:55432/offline")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 
+from repositories.analysis_repository import AnalysisRepository
+from repositories.ticket_repository import TicketRepository
 from scripts import triage_all
 from scripts.triage_all import build_parser, controller_policy_from_args
 from services.automatic_processing_policy import (AutomaticProcessingPolicy,
@@ -189,7 +193,6 @@ class ControllerPolicyTests(unittest.TestCase):
 
     def test_shared_selection_claim_predicate_uses_only_trusted_metadata_and_durable_state(self):
         from sqlalchemy import select
-        from sqlalchemy.dialects import postgresql
         from models.analysis import TicketProcessing
         from repositories.processing_eligibility import automatic_processing_predicates
         query = select(TicketProcessing.ticket_id).where(*automatic_processing_predicates(policy()))
@@ -200,6 +203,39 @@ class ControllerPolicyTests(unittest.TestCase):
         self.assertIn("ticket_processing.attempt_count <", sql)
         self.assertIn("ticket_processing.lease_expires_at <= clock_timestamp()", sql)
         self.assertIn("ticket_analyses", sql)
+
+
+class ControllerEligibilitySqlTests(unittest.IsolatedAsyncioTestCase):
+    async def test_csv_predicate_is_correlated_in_discovery_and_claim(self):
+        result = Mock()
+        result.scalars.return_value.all.return_value = []
+        session = Mock(execute=AsyncMock(return_value=result))
+        await TicketRepository(session).discover_automatic_processing_ids(policy())
+        discovery = session.execute.await_args.args[0].compile(dialect=postgresql.dialect())
+        await AnalysisRepository(session).claim("synthetic", uuid4(), 180, automatic_policy=policy())
+        claim = session.execute.await_args.args[0].compile(dialect=postgresql.dialect())
+
+        for statement in (discovery, claim):
+            sql = str(statement)
+            self.assertIn("FROM csv_import_rows JOIN csv_imports ON csv_imports.id = csv_import_rows.import_id", sql)
+            self.assertIn("csv_import_rows.ticket_id = ticket_ingestion.ticket_id", sql)
+            self.assertIn("csv_imports.origin = ticket_ingestion.origin", sql)
+            self.assertIn("csv_import_rows.outcome =", sql)
+            self.assertIn("accepted", statement.params.values())
+            self.assertIn(CUTOFF, statement.params.values())
+            self.assertNotIn("csv_imports.status", sql)
+
+    async def test_rest_only_and_manual_statements_do_not_reference_csv_tables(self):
+        result = Mock()
+        result.scalars.return_value.all.return_value = []
+        session = Mock(execute=AsyncMock(return_value=result))
+        rest_policy = policy(scopes=frozenset({("api", "client-a")}))
+        await TicketRepository(session).discover_automatic_processing_ids(rest_policy)
+        for automatic_policy in (rest_policy, None):
+            await AnalysisRepository(session).claim("synthetic", uuid4(), 180, automatic_policy=automatic_policy)
+        for call in session.execute.await_args_list:
+            sql = str(call.args[0].compile(dialect=postgresql.dialect()))
+            self.assertNotIn("csv_import", sql)
 
 
 class ControllerRunTests(unittest.IsolatedAsyncioTestCase):
