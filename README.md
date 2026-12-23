@@ -1,226 +1,266 @@
-# ResolveIQ
+# ResolveIQ — AI-Powered Support Intelligence Platform
 
-**AI-Powered Customer Support Intelligence & Request Management**
+**Under Active Development** · Python · FastAPI · PostgreSQL · Redis · Groq · Streamlit
 
-ResolveIQ is an independently developed personal software project under active development.
+ResolveIQ helps support teams decide which tickets need attention first. It uses Groq to classify each ticket by priority and category, analyze customer sentiment, summarize the issue, and generate tags.
 
-ResolveIQ helps support teams understand incoming customer requests without manually reading every message to determine urgency and intent. It classifies support emails, summarizes the issue, and presents priority, category, and sentiment distributions for review.
+The backend saves tickets from authenticated REST requests and CSV uploads to PostgreSQL before analysis begins. Teams can keep accepting tickets during an AI provider outage. In the connected Streamlit dashboard, reviewers can search summaries and filter tickets by priority, category, and sentiment.
 
-## Current capabilities
+- **Idempotent REST intake.** Within the same integration, reusing an idempotency key returns the original ticket ID only if the normalized payload matches. A conflicting payload returns `409 Conflict`.
+- **Partial CSV success.** Valid rows become tickets even when other rows fail validation. Row-level receipts identify each rejected row and explain what to correct.
+- **Recoverable processing.** After a lease expires, a later run can reclaim the ticket only if it still meets the eligibility rules and has attempts remaining. Atomic claims and fencing tokens prevent a stale processor from overwriting a newer result.
+- **Reproducible verification.** One command creates a disposable PostgreSQL 16 instance, applies migrations, runs integration tests, and checks cleanup.
 
-- **Priority:** `low`, `medium`, `high`, `critical`.
-- **Category:** `billing`, `technical`, `feature_request`, `complaint`, `general`.
-- **Sentiment:** `positive`, `neutral`, `negative`, `angry`.
-- A summary and tags for each analyzed request, with Pydantic validation of structured results. The existing public model schema is preserved; durable storage additionally bounds tags to at most five nonempty strings of at most 64 characters. Invalid results fail processing rather than being silently truncated.
-- Groq-hosted classification using `openai/gpt-oss-120b` as primary and `openai/gpt-oss-20b` as fallback. Each model retries rate-limit errors after 1, 2, and 4 seconds; primary failure triggers fallback.
-- FastAPI endpoints for creating, listing, and analyzing stored requests, plus cached aggregate reads and refreshes.
-- Authenticated REST and CSV intake store requests for durable processing without calling Groq during intake. REST intake tracks retries by integration. CSV intake records per-row outcomes and exposes integration-scoped import history.
-- A standalone Streamlit demo with 50 synthetic requests, live analysis, and CSV export.
-- A PostgreSQL/Redis-connected Streamlit dashboard with five priority KPI cards, three analysis charts, search and classification filters, analyzed-only CSV export, an All Requests view, and expandable architecture notes.
+[Try the demo](#try-the-demo) · [Architecture](#architecture) · [API](#api) · [Local setup](#connected-local-development) · [Verification](#verification) · [Roadmap](#roadmap)
 
-The existing scope does not include Gmail integration, RAG, React, or autonomous agents.
+## Try the demo
 
-## Architecture and technology
+The standalone Streamlit demo (`streamlit_app.py`) includes **50 synthetic tickets** with saved analyses. Explore charts, filter tickets, and export CSV without starting the backend or configuring PostgreSQL, Redis, or an API key.
 
-| Layer | Technology | Responsibility |
-|---|---|---|
-| Runtime | Python (local environment: 3.14; bundled dev container: 3.11) | Application and scripts |
-| HTTP API | FastAPI, Uvicorn | Request validation, routing, dependency injection, Swagger docs |
-| Validation/configuration | Pydantic 2, pydantic-settings, python-dotenv | Typed input/output and local environment loading |
-| AI | Groq, LangChain, langchain-groq | Structured classification, retries, model fallback |
-| Durable storage | PostgreSQL 16, async SQLAlchemy, asyncpg | Raw requests, one current compact analysis, and durable processing state |
-| Migrations | Alembic | Versioned schema adoption, upgrade and rollback |
-| Classification cache | Redis 7, redis-py | Results under `triage:ticket:{id}` with a 7-day TTL |
-| Aggregate cache | Redis | Counts under `triage:overview` with a 24-hour TTL |
-| Interface | Streamlit, pandas | Charts, request tables, standalone CSV export |
-| Local infrastructure | Docker Compose | PostgreSQL and Redis with persistent named volumes for local development |
+To ingest tickets through the API, track CSV imports, or review persisted results in the connected dashboard (`dashboard.py`), follow [Connected local development](#connected-local-development).
 
-```text
-POST /tickets -> PostgreSQL: raw request + pending -> COMMIT
-              -> PostgreSQL: processing claim -> COMMIT (session closes)
-              -> Groq -> validated compact classification
-              -> PostgreSQL: current analysis + completed state -> COMMIT
-              -> optional Redis cache write / overview invalidation
-
-GET /tickets / dashboard -> PostgreSQL version metadata
-                        -> current Redis hit, or authoritative PostgreSQL result
-GET /overview -> SQL-version-checked aggregate cache, or PostgreSQL computation
-
-streamlit_app.py -> 50 bundled synthetic examples + session state
-                -> Groq only on explicit form submission; no backend persistence
-```
-
-The connected dashboard’s Support Intelligence view reads PostgreSQL and Redis through repositories and services. Its separate CSV Imports view uses authenticated FastAPI requests for integration-owned history. Its five priority KPIs, three charts, filters and CSV use valid current analyses anchored to PostgreSQL request IDs. Completed results remain visible when Redis expires or is unavailable. Missing analyses never default to Low; ordinary reads never invoke Groq.
-
-Redis keys and TTLs remain `triage:ticket:{id}` (seven days) and `triage:overview` (24 hours). New values add version metadata while retaining the existing public fields. Cache misses can be repopulated after reading PostgreSQL. Each cache operation has a one-second deadline; one cache-write failure stops further repopulation in that read. SQL metadata is checked even on cache hits. **Refresh Overview** explicitly recomputes SQL-derived counts; GET also falls back to SQL if its aggregate is missing, stale or unavailable.
-
-The dashboard still loads the local dataset for filtering/export; large deployments should add SQL pagination/projections and aggregates. Concurrent requests are read at ordinary PostgreSQL read-committed boundaries, rather than a global cross-request snapshot. The standalone demo remains independent and session-only.
-
-## Project layout
-
-```text
-app/             FastAPI entry point, routers, dependency factories
-db/              Environment settings, async PostgreSQL and Redis clients
-models/          Raw ticket, current analysis, and processing-state models
-migrations/      Alembic environment and four versioned revisions
-dtos/            Pydantic request, response, and classification schemas
-repositories/    PostgreSQL data access and Redis classification cache
-services/        Classification, processing orchestration, cache-aside and SQL-derived overview
-scripts/         Database setup, seed loading, bulk analysis, overview refresh
-data/            Seed provenance notes and local seed batches excluded from publication
-ui_branding.py   Shared Streamlit branding
-streamlit_app.py Standalone demo (no PostgreSQL or Redis needed)
-dashboard.py     PostgreSQL/Redis-connected dashboard
-```
-
-## Local installation
-
-Run commands from the project root. Use an existing working virtual environment if available. For a new environment on Windows PowerShell:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-On macOS/Linux, replace `.\.venv\Scripts\python.exe` below with `.venv/bin/python`.
-
-### Environment configuration
-
-Run from the repository root. Keep an existing `.env` and its working values. For a fresh setup, copy the template only if the local file is absent.
-
-```powershell
-if (!(Test-Path .env)) { Copy-Item .env.example .env }
-```
-
-| Setting | Local configuration |
-|---|---|
-| `GROQ_API_KEY` | Leave unset or blank when live analysis is unnecessary. Supply a key manually for authorized live development or testing. The backend settings schema requires the field at import time, so a fresh connected setup can retain the blank template entry. Live classification requires a usable key. |
-| `DATABASE_URL` | For a fresh connected setup, fill and uncomment `postgresql+asyncpg://<ROLE>:<PERCENT_ENCODED_PASSWORD>@127.0.0.1:55432/<DB_NAME>` in the local `.env`. Percent-encode reserved characters in the password component, such as `@` as `%40`. Leave the rest of the URL syntax intact. |
-| `REDIS_URL` | The local Compose endpoint is `redis://127.0.0.1:6379/0`. Keep the existing value on a working setup. |
-
-The backend reads process variables before the `.env` in its current working directory. For ordinary online Alembic commands, a nonempty process `DATABASE_URL` takes precedence over the repository-root `.env`. The standalone demo loads `.env` without overriding existing shell variables, then checks Streamlit secrets before falling back to the process environment.
-
-The optional `.streamlit/secrets.toml.example` contains a commented blank entry. Uncomment and fill it only when you intend to supply the key through a local `.streamlit/secrets.toml` file. An active empty entry can mask an existing shell or `.env` key. Leave it commented to use those sources. Keep actual credential files local.
-
-Backend startup reports fixed diagnostics for settings validation and expected PostgreSQL or Redis initialization configuration errors. It names only known configuration fields and omits the original exception, input values, and URL details. Online Alembic reports a fixed diagnostic for expected database URL and engine configuration errors. The isolated database runner reports a fixed diagnostic when its source URL is missing or cannot be parsed. Direct settings inspection, connection failures, and later runtime diagnostics have separate exposure risks. Keep raw diagnostic output private.
-
-#### Optional REST and CSV configuration
-
-- `RESOLVEIQ_API_INTEGRATIONS` is the server-side JSON mapping of logical integration IDs to unique lowercase, 64-character SHA-256 digests. An integration ID identifies the caller in the application. It is independent of browser CORS. Clients send the matching high-entropy raw key in `X-API-Key`. Keys use 32–256 printable ASCII characters without spaces. Missing or invalid registry configuration makes authenticated intake unavailable.
-- The connected dashboard's CSV Imports view reads `RESOLVEIQ_CSV_UI_API_KEY` from its own process environment. Supply the matching **raw** integration key there and keep it server-side. `RESOLVEIQ_CSV_UI_API_BASE_URL` defaults to `http://127.0.0.1:8000` and accepts a loopback HTTP origin. The client sends the key in the header to that API.
-- Optional `RESOLVEIQ_CSV_*` upload limit overrides belong in the API process environment. They can lower the built-in ceilings. The envelope limit must cover the file limit, numeric minima still apply, and invalid settings can stop API startup. The commented limits in [the environment template](.env.example) list the names and defaults.
-
-### Standalone Streamlit demo
-
-```powershell
-.\.venv\Scripts\python.exe -m streamlit run streamlit_app.py --server.address 127.0.0.1 --server.port 8501
-```
-
-Open [the standalone demo locally](http://127.0.0.1:8501). The 50 embedded samples and their saved analyses work without PostgreSQL, Redis, FastAPI, or a Groq key. When a key is supplied, explicit form submission sends the ticket **subject and body to Groq**, an external provider. The demo keeps live submissions in Streamlit session state. Use approved data, and handle CSV downloads as sensitive because they can contain message bodies and contact details.
-
-#### Dev Container
-
-After the dependency installation completes, start the demo manually from a terminal inside the container.
+From the repository root, create a virtual environment with Python 3.11 or newer.
 
 ```sh
+python -m venv .venv
+```
+
+Activate it with `source .venv/bin/activate` in Bash or `.\.venv\Scripts\Activate.ps1` in PowerShell. Install the dependencies and start Streamlit.
+
+```sh
+python -m pip install -r requirements.txt
 python -m streamlit run streamlit_app.py --server.address 127.0.0.1 --server.port 8501
 ```
 
-If you need to reach the demo from outside the container, forward port `8501` manually and keep the forwarded port private. The container has its own loopback interface. The Windows host's loopback PostgreSQL and Redis endpoints are intended for the host-side connected stack.
+Open [the demo](http://127.0.0.1:8501). The demo keeps new results in session memory. With a configured Groq key, submitting the analysis form sends the subject and body to Groq. Use synthetic data and keep exports private.
 
-### Connected local stack
+## Architecture
 
-PostgreSQL maps host port `55432` to container port `5432`. Redis uses host port `6379`. Both are bound to IPv4 loopback.
+REST and CSV share the same ticket writer. An operator starts each processing pass explicitly. The standalone demo runs separately.
 
-PostgreSQL requires the ignored `./.secrets/postgres-bootstrap-password` file for both fresh and initialized volumes. Provision it through the approved owner procedure. Use a masked prompt and create-new operation. Write the raw password as UTF-8 without a BOM or line breaks. Percent-encode reserved characters only in the password component of the existing application `DATABASE_URL`. On local NTFS, the provisioning account must own the directory and file. Protect the directory ACL from inheritance and allow access only to that account and LocalSystem. Keep the file and its ancestors free of junctions and symlinks. Review any permission mismatch before proceeding.
-
-Compose gives only PostgreSQL a read-only bind of the plaintext file at the configured password-file destination. Host and Docker administrators can access it. The startup guard rejects an invalid file before calling the official PostgreSQL entrypoint, including when the data volume is initialized. The long bind requests that Docker leave missing host paths absent. On the tested Windows Docker Desktop stack, the original direct missing-source no-creation test **FAILED**. Docker created a directory and the guard blocked PostgreSQL startup. F08 remains **OPEN**. Hold runtime verification and cutover pending platform qualification and separate approval.
-
-PostgreSQL uses the bootstrap password when initializing an empty data directory. An existing initialized volume retains its stored roles and passwords. Preserve the exact existing volume, role credentials, DSN, container names, and port assignments. `docker compose restart` does not apply changes to the Compose service definition. An approved `docker compose up` can recreate PostgreSQL when the configuration changes.
-
-For any future, separately approved **fresh** Windows setup, first complete platform qualification, disposable verification, and credential provisioning. Verify the local Docker context, Engine ID, project name, free ports, and application DSN against the approved inventory. The value `approved-fresh-project` in the reference command is an illustrative placeholder for the approved project name.
-
-**Experimental wrapper.** Offline-verified within its recorded scope. Runtime-unverified and currently unauthorized for execution. The invocation below is for reference only. Do not execute it until the wrapper is appropriately qualified and execution is separately authorized.
-
-```powershell
-.\scripts\Invoke-ResolveIQLocalDeployment.ps1 -Context desktop-linux -ProjectName approved-fresh-project -ExpectedEngineId 'approved-engine-id'
+```mermaid
+flowchart TB
+    REST["REST intake"] --> Ingest["Shared ingestion service"]
+    CSV["CSV upload"] --> Import["CSV import service"]
+    Import -->|Valid rows| Ingest
+    Import -->|Row receipts| DB[(PostgreSQL)]
+    Ingest -->|Ticket and pending state| DB
+    Controller["One-shot controller"] -->|Candidate IDs| Process["Processing service"]
+    Process <-->|Claims and results| DB
+    Process <-->|Inference| Groq["Groq"]
+    Process -->|After commit| Cache[(Redis)]
+    DB --> Reads["Ticket and overview reads"]
+    Cache --> Reads
+    Reads --> API["Results API"]
+    Reads --> UI["Streamlit dashboard"]
+    DB --> History["CSV history API"]
+    History --> UI
 ```
 
-The [wrapper](scripts/Invoke-ResolveIQLocalDeployment.ps1) runs [preflight](scripts/Test-PostgresCompose.ps1) and uses the validated Compose arguments in the same invocation. Preflight checks the file, NTFS permissions, and resolved model, and rejects empty files, a leading UTF-8 BOM, CR/LF, and embedded NUL bytes without printing the content. Compose receives the Windows null device as its env file. The application continues to resolve its own dotenv. The wrapper refuses existing resource conflicts and uses only local images. A successful result requires verified container identity, health, mounts, network, and loopback bindings in addition to a successful Compose exit. Database authentication remains a separate check.
+The dashboard's **Support Intelligence** view reads through the repositories and services directly. **CSV Imports** uses the authenticated HTTP API and shows only the configured integration's imports. The dashboard distinguishes tickets awaiting analysis from low-priority tickets. A failed reanalysis can leave the previous valid result available.
 
-Keep the credential source, configuration, Docker context, and other Docker operations stable during startup. The wrapper serializes its own invocations in the same Windows session and holds a read lock on the Compose file. A direct Docker invocation by an administrator can bypass the wrapper. Engine-managed restarts rely on the container guard. The wrapper cannot prevent Docker Desktop from creating a missing bind source during a direct request. Qualify the exact target platform separately, including missing-source behavior, authenticated readiness, cluster preservation, and recovery.
+### From submission to result
 
-The wrapper supports fresh deployment only. Existing deployments require a separately approved PostgreSQL-only cutover procedure with the exact mounted volume and verified recovery readiness. The standalone preflight still accepts a reviewed external-volume override and its exact recorded volume name through `-VolumeOverride` and `-ExistingVolume`.
+1. **Handle REST retries.** Each retry key is scoped to a source and integration. PostgreSQL enforces uniqueness. The service compares a hash of the normalized payload on replay and rejects conflicting reuse. It commits the ticket, intake metadata, and pending state together.
+2. **Record CSV progress per row.** An accepted receipt and its ticket commit together. Rejected rows carry error codes and, when available, field names. Retrying the same import key with identical file bytes can resume interrupted work without duplicating accepted tickets.
+3. **Select and claim.** The controller selects tickets by server receipt time, oldest first, including receipts exactly at the cutoff. The claim rechecks eligibility atomically. CSV tickets require an accepted receipt from the same integration. REST-only selection works without CSV table privileges.
+4. **Keep inference outside transactions.** The processing service commits a 180-second lease and closes the transaction before calling Groq. Completion requires the current claim token and an unexpired lease. A new claim after expiry must pass the same eligibility and attempt-limit checks.
+5. **Publish after commit.** PostgreSQL holds the current analysis. Reads verify input and pipeline versions and match cached results to the committed analysis token. Stale, missing, or unavailable cache entries fall back to PostgreSQL. Reading results never triggers inference.
 
-A failed validation submits no mutating Docker request. After a reported failure or interruption during dispatch, inspect `$ResolveIQLocalDeploymentEvidence` in the same PowerShell session before taking recovery action. It records the last invocation's phase, native exit status when available, and verified container state without dumping native output. A dispatch without a confirmed result leaves the resulting state uncertain. Preserve the volume and credentials, and review any unexpected directory at the missing-source path before cleanup. The wrapper performs no automatic retry, teardown, or rollback.
+### AI processing and reliability
 
-#### Database migrations
+The backend asks Groq for a structured result and validates it with Pydantic. For example, an export failure might receive `high` priority, a `technical` category, and `negative` sentiment. The [failure classifier](services/provider_retry.py) uses provider status codes, structured error fields, and transport exceptions. The [triage service](services/triage_service.py) enforces one budget per inference operation.
 
-| Revision | Purpose |
-|---|---|
-| `0001_existing_tickets` | Adopts and validates the existing raw `tickets` table or creates it for an empty database. |
-| `0002_durable_analysis` | Adds durable analysis and processing tables and creates pending processing rows for existing tickets. |
-| `0003_ticket_ingestion` | Adds intake provenance and idempotency metadata. |
-| `0004_csv_import_foundation` | Adds owned CSV import and row receipt tables. |
+| Decision | Backend behavior |
+| --- | --- |
+| Dispatch budget | One initial call, up to three shared retries, and at most one model switch. The ceiling is **five application dispatches** across both models. SDK retries are disabled. |
+| Retry | Recognized rate limits, temporary service unavailability, and connection setup failures can retry. Exponential backoff uses full jitter with ceilings of 1, 2, then 4 seconds. |
+| Provider timing | Valid `Retry-After` and `retry-after-ms` hints set a minimum wait. A provider veto prevents a retry or switch. A new dispatch must fit within the remaining deadline. |
+| Fallback | Only a recognized model-specific unavailability error can switch from `openai/gpt-oss-120b` to `openai/gpt-oss-20b`. The retry budget carries over. |
+| Stop | Authentication, permissions, quota, invalid output, unknown failures, and ambiguous outcomes such as a lost response end the operation without resending. |
 
-After separate approval for the intended database, use Alembic to apply the chain.
+A single database claim can span multiple provider calls. Fencing protects the stored result. Exactly-once external inference and billing cannot be guaranteed.
 
-```powershell
-.\.venv\Scripts\python.exe -B -m alembic upgrade head
+### Data model
+
+```mermaid
+erDiagram
+    tickets ||--o| ticket_ingestion : "has provenance"
+    tickets ||--o| ticket_processing : "tracks work"
+    tickets ||--o| ticket_analyses : "has current result"
+    csv_imports ||--o{ csv_import_rows : "records outcomes"
+    ticket_ingestion |o--o| csv_import_rows : "links accepted row"
 ```
 
-Use Alembic for the connected schema and preserve existing volumes and records. Following GH-2D acceptance, all six seed batches remain excluded from publication. `scripts.load_seed` still expects all six under `data/`, so skip seeding on a fresh checkout until an approved dataset is available. See [Seed data and demo samples](data/README.md).
+An import row is identified by its import ID and row number. Only an accepted row links to a ticket through `ticket_ingestion`. A ticket has at most one current analysis. Legacy tickets can exist without intake metadata.
 
-#### API and connected dashboard
-
-In separate terminals on the host, start the API and dashboard for local development.
-
-```powershell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
-.\.venv\Scripts\python.exe -m streamlit run dashboard.py --server.address 127.0.0.1 --server.port 8502
-```
-
-Open [Swagger documentation](http://127.0.0.1:8000/docs), [API health](http://127.0.0.1:8000/health), or [the connected dashboard](http://127.0.0.1:8502). Keep these surfaces local. The legacy API routes are unauthenticated, API CORS settings are permissive, and the main dashboard shows global data.
-
-In **Support Intelligence**, use **Analyzed Requests** for completed durable results and **All Requests** to include requests without analysis. Filters affect the table and analyzed-only CSV download. The export can contain full subjects and summaries. **Refresh Overview** recomputes PostgreSQL aggregates and updates the Redis cache when available. The **CSV Imports** view reads integration-owned history through authenticated FastAPI requests.
-
-Manual triage can call Groq, and an explicit forced reanalysis can replace an existing result. Run it only in a separately authorized workflow. The overview refresh script reads PostgreSQL and writes the aggregate cache without calling Groq.
-
-### Offline tests
-
-```powershell
-.\.venv\Scripts\python.exe -B scripts/run_offline_tests.py
-```
-
-This runner uses synthetic settings, skips PostgreSQL integration cases, and guards common service/provider socket connections. Its guard still permits some loopback connections. Use an environment with independently enforced network controls when full isolation is required.
-
-### PostgreSQL-backed integration tests
-
-The isolated runner reads the working database by default to compare snapshots before and after the tests. Use `--no-working-snapshot` only under separate authorization for PostgreSQL administrative database access, test-database creation, and migration.
-
-```powershell
-.\.venv\Scripts\python.exe -B scripts/run_isolated_tests.py --no-working-snapshot
-```
-
-The flag skips the working-database snapshots. The runner still connects to the PostgreSQL `postgres` administrative database, creates and migrates a separate test database, and retains it for review. This is a live database test.
-
-## Existing API contract
-
-UI terminology uses “request” and “analysis”; existing route names, `ticket_*` IDs, response fields, schemas, and Redis keys retain their original names for compatibility.
-
-Swagger groups the endpoints under **System Health**, **Support Requests**, **Support Analytics**, **API Intake**, and **CSV Intake**. The existing `triage` response field contains **AI Analysis Results**; its name remains unchanged for API clients. Operation IDs, request/response schemas, and endpoint paths are preserved.
-
-| Method | Route | Swagger summary | Behavior |
-|---|---|---|---|
-| GET | `/health` | Check API Health | Process liveness; no PostgreSQL, Redis, or Groq calls |
-| GET | `/overview` | Read Support Intelligence Overview | SQL-derived overview; cache misses/outages fall back to SQL (200) |
-| POST | `/overview/refresh` | Refresh Support Intelligence Overview | Recompute durable SQL counts and best-effort cache them; no AI calls |
-| POST | `/tickets` | Create and Analyze Support Request | Persist a caller-supplied request and attempt analysis; 409 for duplicate ID; analysis may be null if AI fails |
-| GET | `/tickets?limit=20&offset=0` | List Support Requests | Paginated requests with durable AI results; validated cache acceleration |
-| POST | `/tickets/{ticket_id}/triage` | Re-analyze Existing Support Request | Explicitly replace current durable analysis; 409 if already processing; failed replacement preserves last result |
-
-The create payload contains `id`, `subject`, `body`, `from_name`, `from_email`, and `created_at`; IDs must match `ticket_NNN`. The current router does not expose `GET /tickets/{ticket_id}`.
+## API
 
 ### Authenticated intake
 
-REST intake accepts JSON at `POST /intake/tickets` and exposes integration-owned status at `GET /intake/tickets/{ticket_id}`. CSV intake accepts a multipart file at `POST /intake/csv-imports`. Use authenticated GET requests to list imports, view an import, or read its row receipts. Both submission paths use an `X-API-Key` header and a stable `Idempotency-Key` for retries. Intake persists pending work. Analysis happens separately and stores the validated result in PostgreSQL.
+All six routes require `X-API-Key`. Both POST routes also require `Idempotency-Key`. Reuse the same key only for retries of the same submission. Choose an idempotency key of 1–128 printable ASCII characters without spaces for compatibility with both endpoints.
+
+| Method | Path | Behavior |
+| --- | --- | --- |
+| POST | `/intake/tickets` | Accept JSON. Returns `201` on creation, `200` on replay, or `409` for a conflicting key or external ID. |
+| GET | `/intake/tickets/{ticket_id}` | Return processing status, attempt count, and any current analysis for this integration's API ticket. |
+| POST | `/intake/csv-imports` | Accept one multipart `file`. Returns `201` for a new import or `200` on replay or successful resume. |
+| GET | `/intake/csv-imports` | List owned imports with cursor pagination. |
+| GET | `/intake/csv-imports/{import_id}` | Return import status and row counts. |
+| GET | `/intake/csv-imports/{import_id}/rows` | Page through receipts and processing details using `after_row`. |
+
+With a valid registry, missing or invalid credentials return `401`. A missing or invalid registry returns `503`. A lookup outside the integration's scope returns `404`.
+
+**Example request body for `POST /intake/tickets`**
+
+```json
+{
+  "subject": "Export stops at the last step",
+  "body": "The sample report closes before the download starts.",
+  "from_name": "Demo User",
+  "from_email": "demo@example.com",
+  "occurred_at": "2026-01-15T09:30:00+05:30",
+  "external_id": "demo-1042"
+}
+```
+
+**Example `201 Created` response**
+
+```json
+{
+  "ticket_id": "a3170e5bd924f680c142",
+  "source": "api",
+  "processing_status": "pending",
+  "replayed": false
+}
+```
+
+A matching replay returns the same ticket ID with `replayed` set to `true` and the current processing status.
+
+CSV requires `subject`, `body`, `from_name`, and `from_email`. `occurred_at` and `external_id` are optional. Both intake paths require a time zone for supplied timestamps and reject values that overflow during UTC conversion. The default file limits are **2 MiB and 500 data rows**.
+
+```csv
+subject,body,from_name,from_email,occurred_at
+Export issue,Report closes early,Demo User,demo@example.com,2026-01-15T04:00:00Z
+Login issue,Reset link expired,Sample User,sample@example.com,invalid-date
+```
+
+For a fresh import, the first row creates a pending ticket. The second receives an `invalid_value` rejection for `occurred_at`. The import finishes as `completed_with_errors`. To fix the error, upload only the corrected row with a new key. Invalid UTF-8, malformed quoting, or invalid headers can reject a whole file.
+
+### Local application routes
+
+These routes have no integration authentication. Keep them on loopback. The API permits broad CORS access and the main dashboard shows global data.
+
+| Method | Path | Behavior |
+| --- | --- | --- |
+| GET | `/health` | Report process liveness without checking downstream services. |
+| POST | `/tickets` | Store a caller-supplied ticket with an ID such as `ticket_001` and attempt analysis. The ticket can persist with `triage: null`. |
+| GET | `/tickets` | List tickets with `limit` (default 20, maximum 200) and `offset`, ordered by `created_at DESC, id DESC`. |
+| POST | `/tickets/{ticket_id}/triage` | Explicitly reanalyze a ticket. An active competing claim can return `409`. |
+| GET | `/overview` | Return aggregate counts with SQL-validated caching. |
+| POST | `/overview/refresh` | Recompute aggregates and refresh the cache when available. |
+
+The unique ID breaks timestamp ties before pagination. Offset pages are deterministic for unchanged data. Concurrent inserts or deletes can still shift page boundaries.
+
+## Connected local development
+
+Use a dedicated development PostgreSQL 16 database and Redis 7 instance. For a self-contained database test, skip this setup and use [disposable verification](#verification).
+
+> [!WARNING]
+> Do not start the stack through Compose or the experimental deployment wrapper. The PostgreSQL service requires a protected bootstrap password file. Docker Desktop can create a directory if the bind source is missing. Preserve existing volumes and credentials. Changing the bootstrap file does not rotate an initialized database’s password.
+
+Activate the virtual environment from [Try the demo](#try-the-demo). Copy [`.env.example`](.env.example) to `.env` only if the local file is absent. Process variables take precedence. Keep credentials out of Git.
+
+| Setting | Purpose |
+| --- | --- |
+| `DATABASE_URL` | Uncomment the template entry and set a `postgresql+asyncpg` URL for the dedicated database. Percent-encode reserved characters in the password component. |
+| `REDIS_URL` | Point to the local Redis instance. |
+| `GROQ_API_KEY` | The backend requires this field at import time. Keep the template value blank unless you intend to run inference. |
+| `RESOLVEIQ_API_INTEGRATIONS` | For intake, map integration IDs to unique lowercase SHA-256 hex digests in a JSON object. Clients send the original high-entropy key, 32–256 printable ASCII characters without spaces. |
+| `RESOLVEIQ_CSV_UI_API_KEY` | For CSV history, supply the matching raw key in the dashboard process environment. `RESOLVEIQ_CSV_UI_API_BASE_URL` defaults to `http://127.0.0.1:8000` and accepts loopback HTTP only. |
+
+Verify the database target before applying migrations. Skip the seed loader on a fresh checkout because the [local seed batches](data/README.md) are excluded from the repository.
+
+```sh
+python -m alembic upgrade head
+```
+
+Run the API and dashboard in separate terminals with the same environment activated.
+
+```sh
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+```sh
+python -m streamlit run dashboard.py --server.address 127.0.0.1 --server.port 8502
+```
+
+Open [Swagger UI](http://127.0.0.1:8000/docs) or the [connected dashboard](http://127.0.0.1:8502).
+
+**Pending processing is opt-in.** Starting the API leaves authenticated submissions pending. Inspect the [controller options](scripts/triage_all.py) with `python -m scripts.triage_all --help`. Running a processing pass can send ticket subjects and bodies to Groq and incur charges.
+
+- Select `--pending-controller` for one sequential pass of up to ten candidates.
+- Repeat `--controller-scope` for each trusted source and integration pair, such as `api:demo` or `csv:demo`. The default origin `local` is excluded.
+- Set `--controller-received-before` to an ISO 8601 cutoff with a time zone. Future cutoffs are rejected.
+
+Eligible tickets must be pending or have an expired claim. They must also have no stored analysis and fewer than two recorded processing attempts.
+
+## Verification
+
+Run the offline suite from the repository root using a clean development environment. The runner uses synthetic settings and skips live PostgreSQL cases. Its socket guard permits some loopback traffic.
+
+```sh
+python -B scripts/run_offline_tests.py
+```
+
+For PostgreSQL integration tests, use a clean shell with the virtual environment active, a Docker CLI connected to a local Linux engine, and a preloaded `postgres:16-alpine` image. Set `RESOLVEIQ_TEST_POSTGRES_IMAGE_ID` to the independently approved full local image ID (`sha256:` followed by 64 lowercase hex digits). Clear database and Docker target overrides in that shell. See the [prerequisites and recovery guide](docs/disposable-postgres.md).
+
+```sh
+python -m scripts.verify_disposable_postgres
+```
+
+The verifier copies allowlisted source files, creates a dedicated network and container with a 1 GiB temporary filesystem, and checks the loopback endpoint, cluster, role, database, and migration revision. It uses synthetic credentials and never needs a working database URL. It checks ownership before cleanup and fails if removal is uncertain. The older `scripts/run_isolated_tests.py` uses a supplied cluster and reads the working database by default.
+
+**Phase 1 engineering checkpoint** · [`dd03e54`](https://github.com/ayushak04/ResolveIQ/commit/dd03e5461d4b47920c8f3e0a91e03b79dba80ad0)
+
+| Verification | Recorded result |
+| --- | --- |
+| Offline regression tests | 329 passed |
+| PostgreSQL 16 integration tests | 61 baseline and 4 supplemental tests passed |
+| Database lifecycle | Alembic upgrade, asyncpg timestamp and cutoff checks, and automatic cleanup passed |
+
+This checkpoint covers offline behavior and a disposable database. It does not establish live provider behavior, end-to-end operation against a working database, or production readiness.
+
+## Technology and project structure
+
+| Area | Technology | Where to look |
+| --- | --- | --- |
+| API and validation | Python, FastAPI, Uvicorn, Pydantic | [Routes](app/routers/), [data contracts](dtos/) |
+| Persistence | PostgreSQL, SQLAlchemy asyncio, asyncpg, Alembic | [Models](models/), [repositories](repositories/), [migrations](migrations/) |
+| Analysis and caching | Groq, LangChain, Redis, redis-py | [Services](services/), [database and cache clients](db/) |
+| Interface | Streamlit, pandas | [Standalone demo](streamlit_app.py), [connected dashboard](dashboard.py) |
+| Local infrastructure | Docker CLI for verification, Docker Compose definitions for development | [Verifier](scripts/verify_disposable_postgres.py), [Compose configuration](docker-compose.yml) |
+| Testing | Python `unittest`, HTTPX, Streamlit AppTest | [Test suite](tests/), [automation](scripts/) |
+
+## Roadmap
+
+These capabilities are planned.
+
+- **Processing** — a managed asynchronous worker, graceful shutdown, advanced recovery, and observability.
+- **Access** — user authentication, workspaces, multi-tenancy, and role-based access control (RBAC).
+- **Product** — API management and analytics, a React dashboard, and public complaint forms with QR integration.
+- **AI and operations** — retrieval-augmented generation (RAG), advanced AI workflows, deployment automation, and operational hardening.
+
+## Author
+
+Designed and developed by [Ayush Kumar](https://github.com/ayushak04).
+
+## Copyright and Usage
+
+Copyright © 2026 Ayush Kumar. All rights reserved.
+
+ResolveIQ is publicly accessible for portfolio demonstration and technical evaluation.
+
+No open-source license is granted for the original project source code. Except as permitted by applicable law and [GitHub's Terms of Service](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service), reproduction, modification, redistribution or commercial use requires prior written permission from the copyright holder.
+
+Third-party dependencies and components remain subject to their respective licenses. The Alembic-derived portions of the [migration template](migrations/script.py.mako) retain Michael Bayer's copyright and permission notice.
