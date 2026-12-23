@@ -10,6 +10,7 @@ UNSAFE_LOGGING_MESSAGE = "Controller requires Groq SDK logging above DEBUG. Disa
 # These SDK modules emit request options and response/exception details.
 _SDK_LOGGER_NAMES = ("groq._base_client", "groq._response")
 _controller_work = ContextVar("controller_provider_logging", default=False)
+_debug_guards: dict[asyncio.AbstractEventLoop, int] = {}
 
 
 class UnsafeProviderLogging(ValueError):
@@ -27,10 +28,14 @@ def require_safe_provider_logging():
 
 @contextmanager
 def protect_provider_logs():
+    # A controller already guards the whole run, including shutdown.
+    if _controller_work.get():
+        yield
+        return
     require_safe_provider_logging()
     loggers = [logging.getLogger(name) for name in (*_SDK_LOGGER_NAMES, "httpx")]
     loop = asyncio.get_running_loop()
-    was_debug = loop.get_debug()
+    guard_debug = loop.get_debug() or loop in _debug_guards
 
     def safe_record(record):
         if not _controller_work.get():
@@ -46,7 +51,9 @@ def protect_provider_logs():
     try:
         # Asyncio debug slow-task warnings can print the repr of a LangChain
         # task carrying a provider exception, including its response body.
-        if was_debug:
+        # Concurrent manual requests on the same loop can finish out of order.
+        if guard_debug:
+            _debug_guards[loop] = _debug_guards.get(loop, 0) + 1
             loop.set_debug(False)
         for logger in loggers:
             logger.addFilter(safe_record)
@@ -55,5 +62,8 @@ def protect_provider_logs():
         for logger in loggers:
             logger.removeFilter(safe_record)
         _controller_work.reset(token)
-        if was_debug:
-            loop.set_debug(True)
+        if guard_debug:
+            _debug_guards[loop] -= 1
+            if not _debug_guards[loop]:
+                del _debug_guards[loop]
+                loop.set_debug(True)

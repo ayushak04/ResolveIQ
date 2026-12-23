@@ -10,12 +10,16 @@ import subprocess
 import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from uuid import uuid4
 import httpx
+from sqlalchemy.dialects import postgresql
 
 os.environ.setdefault("GROQ_API_KEY", "offline-placeholder")
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://offline:offline@localhost:55432/offline")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 
+from repositories.analysis_repository import AnalysisRepository
+from repositories.ticket_repository import TicketRepository
 from scripts import triage_all
 from scripts.triage_all import build_parser, controller_policy_from_args
 from services.automatic_processing_policy import (AutomaticProcessingPolicy,
@@ -25,6 +29,7 @@ from services.pending_processing_controller import ControllerRunSummary, Pending
 from services.processing_service import (AnalysisFailed, ProcessingBusy,
     ProcessingResult)
 from services.triage_service import TriageService
+from services.provider_retry import Failure, ProviderFailure
 from tests.test_analysis import output
 
 
@@ -184,12 +189,11 @@ class ControllerPolicyTests(unittest.TestCase):
         with patch("services.triage_service.ChatGroq", side_effect=[primary, fallback]) as constructor:
             TriageService(api_key="offline-key")
         self.assertNotIn("timeout", constructor.call_args.kwargs)
-        self.assertNotIn("max_retries", constructor.call_args.kwargs)
+        self.assertEqual([call.kwargs["max_retries"] for call in constructor.call_args_list], [0, 0])
         self.assertNotIn("max_tokens", constructor.call_args.kwargs)
 
     def test_shared_selection_claim_predicate_uses_only_trusted_metadata_and_durable_state(self):
         from sqlalchemy import select
-        from sqlalchemy.dialects import postgresql
         from models.analysis import TicketProcessing
         from repositories.processing_eligibility import automatic_processing_predicates
         query = select(TicketProcessing.ticket_id).where(*automatic_processing_predicates(policy()))
@@ -202,10 +206,41 @@ class ControllerPolicyTests(unittest.TestCase):
         self.assertIn("ticket_analyses", sql)
 
 
+class ControllerEligibilitySqlTests(unittest.IsolatedAsyncioTestCase):
+    async def test_csv_predicate_is_correlated_in_discovery_and_claim(self):
+        result = Mock()
+        result.scalars.return_value.all.return_value = []
+        session = Mock(execute=AsyncMock(return_value=result))
+        await TicketRepository(session).discover_automatic_processing_ids(policy())
+        discovery = session.execute.await_args.args[0].compile(dialect=postgresql.dialect())
+        await AnalysisRepository(session).claim("synthetic", uuid4(), 180, automatic_policy=policy())
+        claim = session.execute.await_args.args[0].compile(dialect=postgresql.dialect())
+
+        for statement in (discovery, claim):
+            sql = str(statement)
+            self.assertIn("FROM csv_import_rows JOIN csv_imports ON csv_imports.id = csv_import_rows.import_id", sql)
+            self.assertIn("csv_import_rows.ticket_id = ticket_ingestion.ticket_id", sql)
+            self.assertIn("csv_imports.origin = ticket_ingestion.origin", sql)
+            self.assertIn("csv_import_rows.outcome =", sql)
+            self.assertIn("accepted", statement.params.values())
+            self.assertIn(CUTOFF, statement.params.values())
+            self.assertNotIn("csv_imports.status", sql)
+
+    async def test_rest_only_and_manual_statements_do_not_reference_csv_tables(self):
+        result = Mock()
+        result.scalars.return_value.all.return_value = []
+        session = Mock(execute=AsyncMock(return_value=result))
+        rest_policy = policy(scopes=frozenset({("api", "client-a")}))
+        await TicketRepository(session).discover_automatic_processing_ids(rest_policy)
+        for automatic_policy in (rest_policy, None):
+            await AnalysisRepository(session).claim("synthetic", uuid4(), 180, automatic_policy=automatic_policy)
+        for call in session.execute.await_args_list:
+            sql = str(call.args[0].compile(dialect=postgresql.dialect()))
+            self.assertNotIn("csv_import", sql)
+
+
 class ControllerRunTests(unittest.IsolatedAsyncioTestCase):
     async def test_httpx_request_logs_are_private_during_controller_run(self):
-        from groq import BadRequestError
-
         credential = "RESOLVEIQ_SYNTHETIC_URL_CREDENTIAL_551b"
         outside_message = "unrelated HTTPX INFO from a sibling task"
         url_logger = logging.getLogger("httpx")
@@ -226,7 +261,8 @@ class ControllerRunTests(unittest.IsolatedAsyncioTestCase):
                 def reply(request):
                     requests.append(request)
                     if use_credential:
-                        return httpx.Response(400, json={"error": {"message": SENSITIVE_MARKER}})
+                        code = "model_decommissioned" if len(requests) == 1 else "invalid_request_error"
+                        return httpx.Response(400, json={"error": {"code": code, "message": SENSITIVE_MARKER}})
                     return httpx.Response(200, json={"choices": [{
                         "index": 0, "finish_reason": "tool_calls", "message": {
                             "role": "assistant", "tool_calls": [{"id": "synthetic-call", "type": "function",
@@ -255,8 +291,9 @@ class ControllerRunTests(unittest.IsolatedAsyncioTestCase):
                         release.set()
                         await sibling
                         if use_credential:
-                            with self.assertRaises(BadRequestError):
+                            with self.assertRaises(ProviderFailure) as failure:
                                 await classifier.triage_with_metadata("Synthetic", SENSITIVE_MARKER)
+                            self.assertEqual(failure.exception.category, Failure.INVALID_REQUEST)
                             raise AnalysisFailed(durable_failure_recorded=True)
                         result = await classifier.triage_with_metadata("Synthetic", SENSITIVE_MARKER)
                         self.assertEqual(result.output, expected)
@@ -324,15 +361,14 @@ class ControllerRunTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([record.getMessage() for record in records], [outside_message])
 
     async def test_groq_mocked_error_cannot_log_ticket_after_runtime_debug_change(self):
-        from groq import BadRequestError
-
         requests = []
         def provider_error(request):
             # Verify the actual adapter sent the synthetic ticket to the fake
             # transport, which reflects the marker in its error too.
             self.assertIn(SENSITIVE_MARKER.encode(), request.content)
             requests.append(request)
-            return httpx.Response(400, json={"error": {"message": SENSITIVE_MARKER}})
+            code = "model_decommissioned" if len(requests) == 1 else "invalid_request_error"
+            return httpx.Response(400, json={"error": {"code": code, "message": SENSITIVE_MARKER}})
 
         transport = httpx.MockTransport(provider_error)
 
@@ -357,8 +393,9 @@ class ControllerRunTests(unittest.IsolatedAsyncioTestCase):
             sdk_log.setLevel(logging.DEBUG)
             self.assertTrue(sdk_log.isEnabledFor(logging.DEBUG))
             self.assertFalse(loop.get_debug())
-            with self.assertRaises(BadRequestError):
+            with self.assertRaises(ProviderFailure) as failure:
                 await real_service.triage_with_metadata("Synthetic", SENSITIVE_MARKER)
+            self.assertEqual(failure.exception.category, Failure.INVALID_REQUEST)
             raise AnalysisFailed(durable_failure_recorded=True)
 
         def processing_factory(sessions, cache, classifier, **kwargs):

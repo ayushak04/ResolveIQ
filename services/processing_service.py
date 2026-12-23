@@ -9,9 +9,10 @@ from models.ticket import Ticket
 from repositories.analysis_repository import AnalysisRepository
 from services.analysis_policy import input_hash, pipeline_version
 from services.cache_policy import cache_call
+from services.provider_retry import INVALID_RESULTS, MODEL_TIMEOUT_SECONDS, ProviderFailure
+from services.triage_service import TriageService
 
 logger = logging.getLogger(__name__)
-MODEL_TIMEOUT_SECONDS = 120
 PROCESSING_LEASE_SECONDS = 180
 # Allow pool checkout, connection setup, fenced completion and commit. The
 # dedicated engine bounds pool/connect at 5s and individual commands at 8s.
@@ -44,7 +45,7 @@ class ProcessingResult:
 
 
 class ProcessingService:
-    def __init__(self, sessions, cache, classifier, *, model_timeout_seconds=None):
+    def __init__(self, sessions, cache, classifier, *, model_timeout_seconds=None, run_deadline=None):
         if model_timeout_seconds is not None and (
                 type(model_timeout_seconds) is not int or not 1 <= model_timeout_seconds <= MODEL_TIMEOUT_SECONDS):
             raise ValueError("model_timeout_seconds must be a positive bounded integer")
@@ -52,6 +53,7 @@ class ProcessingService:
         self.cache = cache
         self.classifier = classifier
         self.model_timeout_seconds = model_timeout_seconds
+        self.run_deadline = run_deadline
 
     async def process(self, ticket_id, *, force=False, automatic_policy=None):
         if automatic_policy is not None and force:
@@ -78,6 +80,8 @@ class ProcessingService:
                     old = records.get(ticket_id)
                     if old and old.input_hash == fingerprint and old.pipeline_version == version:
                         return ProcessingResult(ticket, old.output(), False)
+                clock = asyncio.get_running_loop().time
+                claim_started = clock()
                 if not await repo.claim(ticket_id, token, PROCESSING_LEASE_SECONDS,
                                         automatic_policy=automatic_policy):
                     raise ProcessingBusy()
@@ -89,24 +93,32 @@ class ProcessingService:
         if automatic_policy is not None:
             timeout = min(timeout, automatic_policy.inference_deadline_seconds)
             try:
-                clock = asyncio.get_running_loop().time
                 query_started = clock()
                 async with self.sessions() as session:
                     remaining = await AnalysisRepository(session).remaining_lease(ticket_id, token)
                 # Charge the whole round trip, including session closure, to the
                 # lease. No assumption about host versus database clock offsets.
-                safe_seconds = remaining.total_seconds() - (clock() - query_started) if remaining is not None else 0
-                if safe_seconds < timeout + LEASE_WRITE_MARGIN_SECONDS:
+                safe_until = query_started + remaining.total_seconds() if remaining is not None else 0
+                if self.run_deadline is not None:
+                    safe_until = min(safe_until, self.run_deadline)
+                deadline = clock() + timeout
+                if deadline + LEASE_WRITE_MARGIN_SECONDS > safe_until:
                     raise ProcessingLeaseLost()
             except (Exception, asyncio.CancelledError):
                 # A replaced/expired token cannot fail a successor. If SQL is
                 # unavailable, the committed lease is left for expiry recovery.
                 await self._fail(ticket_id, token, "lease_check_failed")
                 raise
+        else:
+            # Charge manual claim latency conservatively without an extra SQL read.
+            deadline = min(clock() + timeout, claim_started + PROCESSING_LEASE_SECONDS - LEASE_WRITE_MARGIN_SECONDS)
         try:
-            result = await asyncio.wait_for(
-                self.classifier.triage_with_metadata(ticket.subject, ticket.body),
-                timeout)
+            if deadline <= clock():
+                raise TimeoutError
+            # Keep the two-argument contract for injected classifiers.
+            options = {"deadline": deadline} if isinstance(self.classifier, TriageService) else {}
+            async with asyncio.timeout_at(deadline):
+                result = await self.classifier.triage_with_metadata(ticket.subject, ticket.body, **options)
             output = compact_output(result.output)
             if not result.model_identifier or len(result.model_identifier) > 120:
                 raise ValueError("Invalid model metadata")
@@ -114,7 +126,9 @@ class ProcessingService:
             await self._fail(ticket_id, token, "cancelled")
             raise
         except Exception as exc:
-            recorded = await self._fail(ticket_id, token, "invalid_result" if isinstance(exc, ValueError) else "provider_failed")
+            invalid = isinstance(exc, ValueError) or (
+                isinstance(exc, ProviderFailure) and exc.category in INVALID_RESULTS)
+            recorded = await self._fail(ticket_id, token, "invalid_result" if invalid else "provider_failed")
             raise AnalysisFailed(durable_failure_recorded=recorded) from None
         try:
             async with self.sessions() as session:

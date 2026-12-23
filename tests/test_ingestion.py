@@ -11,6 +11,9 @@ from dtos.ingestion import IngestionContext, TicketIntake
 from models.ingestion import TicketIngestion
 from services.ingestion_service import IngestionService
 
+UTC_OVERFLOWS = ("0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00")
+UTC_LIMITS = ("0001-01-01T01:00:00+01:00", "9999-12-31T22:59:59.999999-01:00")
+
 
 def intake(**changes):
     return TicketIntake(**dict(dict(subject="Support question", body="Customer-supplied text",
@@ -66,6 +69,25 @@ class IntakeValidationTests(unittest.TestCase):
         self.assertEqual(intake(occurred_at="2026-01-01T05:30:00+05:30").occurred_at,expected)
         self.assertEqual(intake(occurred_at=expected).occurred_at,expected)
 
+    def test_utc_overflow_is_a_field_validation_error(self):
+        just_outside = ("0001-01-01T00:59:59.999999+01:00", "9999-12-31T23:00:00-01:00")
+        for text in UTC_OVERFLOWS + just_outside:
+            for value in (text, datetime.fromisoformat(text)):
+                with self.subTest(value=value):
+                    with self.assertRaises(ValidationError) as raised:
+                        intake(occurred_at=value)
+                    error, = raised.exception.errors()
+                    self.assertEqual(error["loc"], ("occurred_at",))
+                    self.assertEqual(error["msg"], "Value error, Timestamp is outside the supported UTC range")
+
+    def test_utc_limits_and_explicit_null_are_preserved(self):
+        for text, expected in zip(UTC_LIMITS, (datetime.min, datetime.max)):
+            with self.subTest(value=text):
+                actual = intake(occurred_at=text).occurred_at
+                self.assertIs(actual.tzinfo, timezone.utc)
+                self.assertEqual(actual, expected.replace(tzinfo=timezone.utc))
+        self.assertEqual(intake(occurred_at=None).model_dump(mode="json"), intake().model_dump(mode="json"))
+
     def test_invalid_or_naive_timestamps_rejected(self):
         for value in ("invalid","2026-01-01T00:00:00",datetime(2026,1,1),123,True,
                       "123","1700000000.0","2026-02-30T00:00:00Z"):
@@ -116,6 +138,20 @@ class IngestionServiceUnitTests(unittest.IsolatedAsyncioTestCase):
         @asynccontextmanager
         async def factory(): yield session
         return factory,session,events
+
+    async def test_equivalent_offsets_replay_the_existing_payload_fingerprint(self):
+        factory, session, _ = self.sessions()
+        # Pre-fix fingerprint for the intake fixture at 2026-01-01T00:00:00Z.
+        session.scalar.return_value = TicketIngestion(ticket_id="a"*20, source="api",
+            payload_hash="cb30f4c6e7c903bc0ea67aec44a05a90c412661cae4af35e8a5b31eea1d7050a")
+        session.get = AsyncMock(return_value=Mock(status="pending"))
+        for timestamp in ("2026-01-01T00:00:00Z", "2026-01-01T05:30:00+05:30"):
+            data = intake(occurred_at=timestamp)
+            self.assertEqual(data.model_dump(mode="json")["occurred_at"], "2026-01-01T00:00:00Z")
+            result = await IngestionService(factory).ingest(data, context())
+            self.assertTrue(result.replayed)
+            self.assertEqual(result.ticket_id, "a"*20)
+        session.add.assert_not_called()
 
     async def test_reuses_existing_repositories_and_commits_before_return(self):
         factory,session,events=self.sessions()

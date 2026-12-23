@@ -271,13 +271,20 @@ class APICreationTests(unittest.IsolatedAsyncioTestCase):
 
 class ModelMetadataTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_fallback_model_is_recorded_and_legacy_triage_still_returns_dto(self):
-        service = object.__new__(TriageService)
-        service._primary = Mock(ainvoke=AsyncMock(side_effect=RuntimeError("unavailable")))
-        service._fallback = Mock(ainvoke=AsyncMock(return_value=output()))
+        import groq
+        import httpx
+
+        response = httpx.Response(404, request=httpx.Request("POST", "https://example.invalid"))
+        unavailable = groq.NotFoundError("Offline", response=response, body={"error": {"code": "model_not_found"}})
+        with patch("services.triage_service.ChatGroq", side_effect=[Mock(), Mock()]):
+            service = TriageService(api_key="synthetic")
+        service._primary.ainvoke = AsyncMock(side_effect=unavailable)
+        service._fallback.ainvoke = AsyncMock(return_value=output())
         result = await service.triage_with_metadata("Offline", "Offline")
         self.assertEqual(result.model_identifier, FALLBACK_MODEL)
         self.assertEqual(result.output, output())
         self.assertEqual(await service.triage("Offline", "Offline"), output())
+        self.assertEqual((service._primary.ainvoke.await_count, service._fallback.ainvoke.await_count), (2, 2))
 
 
 class StandaloneTests(unittest.TestCase):

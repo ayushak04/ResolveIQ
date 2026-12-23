@@ -142,21 +142,22 @@ async def main(limit: int | None, ticket_id: str | None, force: bool, *, control
         else:
             tickets = await repo.list_all(limit=10_000, offset=0)
     cache = TriageCacheRepository(redis_client)
-    service = ProcessingService(SessionLocal, cache, TriageService())
     processed = skipped = failed = 0
-    for ticket in tickets:
-        if limit is not None and processed + failed >= limit:
-            break
-        try:
-            outcome = await service.process(ticket.id, force=force)
-            if not outcome.processed:
-                skipped += 1
-                continue
-            processed += 1
-        except Exception as exc:
-            failed += 1
-            logger.error("Intentional analysis failed (%s)", type(exc).__name__)
-        await asyncio.sleep(PACING_SECONDS)
+    async with TriageService.for_manual() as classifier:
+        service = ProcessingService(SessionLocal, cache, classifier)
+        for ticket in tickets:
+            if limit is not None and processed + failed >= limit:
+                break
+            try:
+                outcome = await service.process(ticket.id, force=force)
+                if not outcome.processed:
+                    skipped += 1
+                    continue
+                processed += 1
+            except Exception as exc:
+                failed += 1
+                logger.error("Intentional analysis failed (%s)", type(exc).__name__)
+            await asyncio.sleep(PACING_SECONDS)
     print(f"Analyzed: {processed}; reused: {skipped}; failed: {failed}")
     async with SessionLocal() as session:
         await OverviewService(TicketRepository(session), cache, redis_client, AnalysisRepository(session)).refresh_overview()

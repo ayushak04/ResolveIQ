@@ -15,7 +15,8 @@ from app.routers.csv_intake import get_csv_read_service
 from db.session import settings
 from dtos.csv_history import CsvHistoryQuery, CsvRowsQuery, CsvImportSummary, CsvImportDetail, CsvImportPage, CsvImportRowPage
 from services.csv_history_cursor import decode_cursor, encode_cursor, InvalidCsvCursor
-from services.csv_import_service import ImportNotFound, CsvReadIntegrityError
+from services.csv_import_service import CsvImportService, ImportNotFound, CsvReadIntegrityError
+from tests.test_ingestion import UTC_LIMITS, UTC_OVERFLOWS
 from tests.test_intake_api import KEY_A, REGISTRY, headers
 
 NOW=datetime(2026,11,1,tzinfo=timezone.utc)
@@ -78,6 +79,18 @@ class ReadContractTests(unittest.TestCase):
         q=CsvHistoryQuery(created_from='2026-11-01T05:30:00+05:30')
         self.assertEqual(q.created_from,NOW)
 
+    def test_history_accepts_utc_limits_and_rejects_out_of_range_filters(self):
+        query = CsvHistoryQuery(created_from=UTC_LIMITS[0], created_to=UTC_LIMITS[1])
+        self.assertEqual(query.created_from, datetime.min.replace(tzinfo=timezone.utc))
+        self.assertEqual(query.created_to, datetime.max.replace(tzinfo=timezone.utc))
+        self.assertEqual(CsvHistoryQuery(created_from=None, created_to=None), CsvHistoryQuery())
+        for field in ('created_from', 'created_to'):
+            for timestamp in UTC_OVERFLOWS:
+                with self.subTest(field=field, timestamp=timestamp):
+                    with self.assertRaises(ValidationError) as raised:
+                        CsvHistoryQuery(**{field: timestamp})
+                    self.assertEqual(raised.exception.errors()[0]['loc'], (field,))
+
 
 class ReadApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -131,6 +144,32 @@ class ReadApiTests(unittest.IsolatedAsyncioTestCase):
             r=await self.client.get('/intake/csv-imports'+suffix,headers=headers())
             self.assertEqual(r.status_code,422,(suffix,r.text));self.assertNotIn('PRIVATE_MARKER',r.text)
         self.service.list_owned.assert_not_awaited();self.service.read_rows.assert_not_awaited()
+
+    async def test_overflow_filters_are_sanitized_before_history_read(self):
+        for field, timestamp in zip(('created_from', 'created_to'), UTC_OVERFLOWS):
+            with self.subTest(field=field):
+                response = await self.client.get('/intake/csv-imports', params={field: timestamp}, headers=headers())
+                self.assertEqual(response.status_code, 422)
+                error, = response.json()['detail']
+                self.assertEqual(error['loc'], ['query', field])
+                self.assertEqual(set(error), {'loc', 'msg', 'type'})
+                self.assertNotIn(timestamp, response.text)
+                self.assertNotIn(KEY_A, response.text)
+        self.service.list_owned.assert_not_called()
+
+    async def test_cursor_timestamp_overflow_is_invalid_before_opening_a_session(self):
+        sessions = Mock()
+        self.service = CsvImportService(sessions)
+        valid = encode_cursor('client-a', CsvHistoryQuery(), SimpleNamespace(created_at=NOW, id=ID))
+        fields = json.loads(base64.urlsafe_b64decode(valid + '=' * (-len(valid) % 4)))
+        for timestamp in UTC_OVERFLOWS:
+            with self.subTest(timestamp=timestamp):
+                raw = json.dumps(dict(fields, created_at=timestamp)).encode()
+                cursor = base64.urlsafe_b64encode(raw).decode().rstrip('=')
+                response = await self.client.get('/intake/csv-imports', params={'cursor': cursor}, headers=headers())
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.json(), {'detail': {'code': 'invalid_csv_cursor'}})
+        sessions.assert_not_called()
 
     async def test_cursor_rejection_and_storage_errors_sanitized(self):
         self.service.list_owned.side_effect=InvalidCsvCursor()

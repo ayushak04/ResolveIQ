@@ -13,12 +13,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from dtos.analysis import ClassificationResult
 from models.analysis import TicketAnalysis, TicketProcessing
+from models.csv_import import CsvImport, CsvImportRow
 from models.ingestion import TicketIngestion
 from models.ticket import Ticket
 from repositories.analysis_repository import AnalysisRepository
 from repositories.ticket_repository import TicketRepository
 from repositories.triage_cache_repository import TriageCacheRepository
 from services.automatic_processing_policy import AutomaticProcessingPolicy
+from services.csv_import_service import row_operation_key
 from services.pending_processing_controller import PendingProcessingController
 from services.processing_service import ProcessingLeaseLost, ProcessingService
 from scripts.triage_all import _controller_engine
@@ -54,14 +56,14 @@ class PostgresPendingProcessingControllerTests(unittest.IsolatedAsyncioTestCase)
 
     async def add(self, ticket_id, *, source="api", origin="client-a", received_at=RECEIVED,
                   status="pending", attempts=0, lease_expires_at=None, claim_token=None,
-                  processing_created_at=RECEIVED, analysis=False, session=None):
+                  processing_created_at=RECEIVED, analysis=False, idempotency_key=None, session=None):
         if session is None:
             async with self.sessions() as owned_session:
                 async with owned_session.begin():
                     await self.add(ticket_id, source=source, origin=origin, received_at=received_at,
                         status=status, attempts=attempts, lease_expires_at=lease_expires_at,
                         claim_token=claim_token, processing_created_at=processing_created_at,
-                        analysis=analysis, session=owned_session)
+                        analysis=analysis, idempotency_key=idempotency_key, session=owned_session)
             return
         session.add(Ticket(id=ticket_id, subject="Subject", body="Body", from_name="Sender",
             from_email="sender@example.com", created_at=RECEIVED))
@@ -70,7 +72,7 @@ class PostgresPendingProcessingControllerTests(unittest.IsolatedAsyncioTestCase)
         await session.flush()
         if source is not None:
             session.add(TicketIngestion(ticket_id=ticket_id, source=source, origin=origin,
-                idempotency_key="key-" + ticket_id, payload_hash="a" * 64, received_at=received_at))
+                idempotency_key=idempotency_key or "key-" + ticket_id, payload_hash="a" * 64, received_at=received_at))
         values = dict(ticket_id=ticket_id, status=status, attempt_count=attempts,
             created_at=processing_created_at, updated_at=processing_created_at)
         if status == "processing":
@@ -80,6 +82,25 @@ class PostgresPendingProcessingControllerTests(unittest.IsolatedAsyncioTestCase)
             session.add(TicketAnalysis(ticket_id=ticket_id, **output().model_dump(),
                 model_identifier=PRIMARY_MODEL, input_hash="a" * 64, pipeline_version="b" * 64,
                 analysis_token=uuid4()))
+
+    async def add_csv_import(self, session, origin, *, status="completed", total_rows=1):
+        import_id = uuid4().hex
+        parent = CsvImport(id=import_id, origin=origin, operation_key=import_id,
+                           content_fingerprint="a" * 64, filename="synthetic.csv",
+                           status=status, total_rows=total_rows)
+        if status == "processing":
+            parent.claim_token = uuid4()
+            parent.lease_expires_at = func.now() + timedelta(minutes=1)
+        session.add(parent)
+        await session.flush()
+        return import_id
+
+    async def add_accepted_csv_row(self, session, ticket_id, import_id, origin, **processing):
+        await self.add(ticket_id, source="csv", origin=origin, session=session,
+                       idempotency_key=row_operation_key(import_id, 1), **processing)
+        await session.flush()
+        session.add(CsvImportRow(import_id=import_id, row_number=1, row_fingerprint="a" * 64,
+                                 outcome="accepted", ticket_id=ticket_id))
 
     async def candidates(self):
         async with self.sessions() as session:
@@ -94,10 +115,13 @@ class PostgresPendingProcessingControllerTests(unittest.IsolatedAsyncioTestCase)
         async with self.sessions() as session:
             async with session.begin():
                 await self.add("ticket_001", processing_created_at=RECEIVED - timedelta(seconds=2), session=session)
-                await self.add("ticket_002", source="csv", origin="client-b", received_at=CUTOFF, session=session)
-                await self.add("older_csv", source="csv", origin="client-b",
-                               received_at=RECEIVED - timedelta(days=90), session=session)
-                await self.add("ticket_010", source="csv", origin="client-a", session=session)
+                at_cutoff = await self.add_csv_import(session, "client-b")
+                await self.add_accepted_csv_row(session, "ticket_002", at_cutoff, "client-b", received_at=CUTOFF)
+                older = await self.add_csv_import(session, "client-b")
+                await self.add_accepted_csv_row(session, "older_csv", older, "client-b",
+                                                received_at=RECEIVED - timedelta(days=90))
+                out_of_scope = await self.add_csv_import(session, "client-a")
+                await self.add_accepted_csv_row(session, "ticket_010", out_of_scope, "client-a")
                 await self.add("ticket_003", origin="client-b", session=session)
                 await self.add("ticket_004", source="website", session=session)
                 await self.add("ticket_005", received_at=CUTOFF + timedelta(microseconds=1), session=session)
@@ -106,6 +130,50 @@ class PostgresPendingProcessingControllerTests(unittest.IsolatedAsyncioTestCase)
                 await self.add("ticket_008", status="completed", session=session)
                 await self.add("ticket_009", analysis=True, session=session)
         self.assertEqual(await self.candidates(), ["older_csv", "ticket_001", "ticket_002"])
+
+    async def test_csv_discovery_and_claim_require_same_origin_accepted_receipt(self):
+        async with self.sessions.begin() as session:
+            unfinished = await self.add_csv_import(session, "client-a", status="processing", total_rows=2)
+            await self.add_accepted_csv_row(session, "unfinished", unfinished, "client-a")
+            mixed = await self.add_csv_import(session, "client-a", status="completed_with_errors", total_rows=2)
+            await self.add_accepted_csv_row(session, "mixed", mixed, "client-a")
+            # A rejected receipt cannot reference a ticket under the CHECK constraint.
+            session.add(CsvImportRow(import_id=mixed, row_number=2, row_fingerprint="b" * 64,
+                                     outcome="rejected", error_code="invalid_row"))
+            await self.add("rejected_row_key", source="csv", session=session,
+                           idempotency_key=row_operation_key(mixed, 2))
+            await self.add("no_receipt", source="csv", session=session)
+            foreign = await self.add_csv_import(session, "client-b")
+            await self.add_accepted_csv_row(session, "wrong_origin", foreign, "client-a")
+            formerly_owned = await self.add_csv_import(session, "client-a")
+            await self.add_accepted_csv_row(session, "stale_candidate", formerly_owned, "client-a")
+
+        self.assertEqual(await self.candidates(), ["mixed", "stale_candidate", "unfinished"])
+        # Model a bad association arriving after discovery to exercise the claim-time check.
+        async with self.sessions.begin() as session:
+            await session.execute(update(CsvImport).where(CsvImport.id == formerly_owned).values(origin="client-b"))
+
+        async with self.sessions.begin() as session:
+            repo = AnalysisRepository(session)
+            for ticket_id in ("no_receipt", "rejected_row_key", "wrong_origin", "stale_candidate"):
+                with self.subTest(ticket_id=ticket_id):
+                    self.assertFalse(await repo.claim(ticket_id, uuid4(), 180, automatic_policy=self.policy))
+                    state = await session.get(TicketProcessing, ticket_id)
+                    self.assertEqual((state.status, state.attempt_count, state.claim_token), ("pending", 0, None))
+            for ticket_id in ("mixed", "unfinished"):
+                with self.subTest(ticket_id=ticket_id):
+                    self.assertTrue(await repo.claim(ticket_id, uuid4(), 180, automatic_policy=self.policy))
+        self.assertEqual(await self.candidates(), [])
+
+    async def test_manual_processing_can_process_receipt_free_csv(self):
+        key = "manual_csv"
+        await self.add(key, source="csv")
+        self.assertEqual(await self.candidates(), [])
+        self.assertTrue((await self.service.process(key)).processed)
+        self.assertFalse((await self.service.process(key)).processed)
+        self.classifier.triage_with_metadata.assert_awaited_once()
+        state = await self.state(key)
+        self.assertEqual((state.status, state.attempt_count, state.claim_token), ("completed", 1, None))
 
     async def test_manual_reuses_controller_winner_then_refreshes_stale_and_forced(self):
         key = "race"
@@ -257,8 +325,11 @@ class PostgresPendingProcessingControllerTests(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(sorted(await asyncio.gather(claim(), claim())), [False, True])
         self.assertEqual((await self.state("ticket_021")).attempt_count, 1)
 
-        await self.add("ticket_022", status="processing", attempts=1,
-                       lease_expires_at=func.now() + timedelta(days=1))
+        async with self.sessions.begin() as session:
+            import_id = await self.add_csv_import(session, "client-a")
+            await self.add_accepted_csv_row(session, "ticket_022", import_id, "client-a",
+                                           status="processing", attempts=1,
+                                           lease_expires_at=func.now() + timedelta(days=1))
         async with self.sessions() as session:
             async with session.begin():
                 self.assertFalse(await AnalysisRepository(session).claim("ticket_022", uuid4(), 180,
