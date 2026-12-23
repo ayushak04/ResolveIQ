@@ -68,10 +68,16 @@ async def prepare(source, *, snapshot_working=True):
         RESOLVEIQ_TEST_DATABASE_URL=target.render_as_string(hide_password=False),
         RESOLVEIQ_WORKING_DATABASE_NAME=source.database,
         GROQ_API_KEY="offline-placeholder", REDIS_URL="redis://localhost:6379/0")
+    await migrate(target)
+    return before, name
+
+
+async def migrate(target):
+    """Use only the injected SQLAlchemy connection for Alembic."""
     engine = create_async_engine(target, poolclass=NullPool, hide_parameters=True)
     try:
         async with engine.begin() as connection:
-            if await connection.scalar(text("SELECT current_database()")) != name:
+            if await connection.scalar(text("SELECT current_database()")) != target.database:
                 raise RuntimeError("Refusing migration on unexpected database")
             def upgrade(sync):
                 config = Config(str(ROOT / "alembic.ini"))
@@ -80,7 +86,6 @@ async def prepare(source, *, snapshot_working=True):
             await connection.run_sync(upgrade)
     finally:
         await engine.dispose()
-    return before, name
 
 
 def _load_source():
